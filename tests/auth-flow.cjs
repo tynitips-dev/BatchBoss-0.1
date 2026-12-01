@@ -5,6 +5,26 @@ const path=require("node:path"),fs=require("node:fs"),vm=require("node:vm");
 const {createRequire}=require("node:module");
 const sdk=createRequire(path.join(__dirname,"../functions/package.json"));
 const ts=sdk("typescript");
+// Vite injects import.meta.env in the browser bundle. The CommonJS VM harness
+// provides the same binding with an empty, offline fixture instead.
+const fixtureViteEnv=Object.freeze({});
+function compileApp(source){
+ const viteEnvTransform=context=>root=>{
+  const visit=node=>{
+   if(ts.isPropertyAccessExpression(node)&&node.name.text==="env"&&
+      ts.isMetaProperty(node.expression)&&node.expression.keywordToken===ts.SyntaxKind.ImportKeyword&&
+      node.expression.name.text==="meta"){
+    return context.factory.createIdentifier("__fixtureViteEnv");
+   }
+   return ts.visitEachChild(node,visit,context);
+  };
+  return ts.visitNode(root,visit);
+ };
+ return ts.transpileModule(source,{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022},
+  transformers:{before:[viteEnvTransform]}
+ }).outputText;
+}
 function appHarness(){
  const states=[],effects=[],listeners=[];let stateIndex=0,authListener,stopped=false;
  const react={
@@ -14,7 +34,7 @@ function appHarness(){
  const fallback=new Proxy(function(){},{get:()=>fallback});
  const module={exports:{}};
  const source=fs.readFileSync(path.join(__dirname,"../web/src/App.tsx"),"utf8");
- const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
+ const code=compileApp(source);
  const requireFake=name=>{
   if(name==="react")return react;
   if(name==="react/jsx-runtime")return {jsx:(type,props)=>({type,props}),jsxs:(type,props)=>({type,props})};
@@ -23,7 +43,7 @@ function appHarness(){
   if(name==="./firebase")return {auth:{},db:{},firebaseConfigured:true,referralPilot:false,bakerFunctions:{}};
   return fallback;
  };
- vm.runInNewContext(code,{require:requireFake,module,exports:module.exports,console,Intl,Date,URLSearchParams,location:{search:""}},{filename:"App.tsx"});
+ vm.runInNewContext(code,{require:requireFake,module,exports:module.exports,console,Intl,Date,URLSearchParams,location:{search:""},__fixtureViteEnv:fixtureViteEnv},{filename:"App.tsx"});
  const render=()=>{stateIndex=0;return module.exports.default();};
  render();const cleanup=effects[0]();
  return {states,listeners,render,auth:user=>authListener(user),cleanup,isStopped:()=>stopped};
@@ -62,8 +82,8 @@ test("account changes clear old data and ignore stale profile/error callbacks",(
 
 // Exercise the real signup/login submit handlers without creating hosted accounts.
 function authScreenHarness(search,metadataFailure=false){
- const states=[],writes=[],updates=[],busy=[];let cursor=0,created=0;
- const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return [states[i],value=>{states[i]=typeof value==='function'?value(states[i]):value;}];},useEffect(){}};
+ const states=[],refs=[],writes=[],updates=[],busy=[];let cursor=0,refCursor=0,created=0;
+ const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return [states[i],value=>{states[i]=typeof value==='function'?value(states[i]):value;}];},useRef(initial){const i=refCursor++;return refs[i]??(refs[i]={current:initial});},useEffect(){}};
  const module={exports:{}},platformModule={exports:{}},workspaceModule={exports:{}};
  const workspaceSource=fs.readFileSync(path.join(__dirname,'../web/src/workspace-utils.ts'),'utf8');
  vm.runInNewContext(ts.transpileModule(workspaceSource,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{module:workspaceModule,exports:workspaceModule.exports,Intl,Error});
@@ -86,10 +106,10 @@ function authScreenHarness(search,metadataFailure=false){
   return fallback;
  };
  const source=fs.readFileSync(path.join(__dirname,'../web/src/App.tsx'),'utf8')+'\nexport { AuthScreen as __AuthScreen };';
- const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
+ const code=compileApp(source);
  class TestFormData{constructor(values){this.values=values}get(key){return this.values[key]??null}}
- vm.runInNewContext(code,{require:requireFake,module,exports:module.exports,console,Intl,Date,URLSearchParams,location:{search},FormData:TestFormData,Error});
- const render=()=>{cursor=0;return module.exports.__AuthScreen({onBusyChange:value=>busy.push(value)})}
+ vm.runInNewContext(code,{require:requireFake,module,exports:module.exports,console,Intl,Date,URLSearchParams,location:{search},navigator:{languages:["en-ZA"],language:"en-ZA"},FormData:TestFormData,Error,__fixtureViteEnv:fixtureViteEnv});
+ const render=()=>{cursor=0;refCursor=0;return module.exports.__AuthScreen({onBusyChange:value=>busy.push(value)})}
  function find(node,predicate){if(!node||typeof node!=='object')return null;if(predicate(node))return node;const children=node.props?.children;for(const child of Array.isArray(children)?children:[children]){const result=find(child,predicate);if(result)return result}return null}
  const form=()=>find(render(),node=>node.type==='form');
  assert.ok(form());
